@@ -1,9 +1,11 @@
+use aiken/collection/list
 use aiken/fuzz
 use aiken/interval.{Interval}
 use cardano/address.{Script, from_script}
 use cardano/assets.{Assets}
 use cardano/transaction.{
-  InlineDatum, Input, Output, OutputReference, Transaction, placeholder,
+  InlineDatum, Input, NoDatum, Output, OutputReference, Transaction,
+  placeholder,
 }
 use contracts_library/smart_wallet/types.{WalletDatum}
 use leash/agent_session.{SessionState, initial_state_valid, validate_withdraw}
@@ -328,4 +330,82 @@ test prop_budget_never_exceeded(
   let accepted =
     agent_spend(amount, session(spent), session(spent + amount), expiry)
   accepted == ( spent + amount <= 20 * ada )
+}
+
+// ------------------------------------------------- agent fee change / self-pay
+
+fn agent_address() -> address.Address {
+  address.from_verification_key(agent)
+}
+
+fn merchant_address() -> address.Address {
+  address.from_verification_key(stranger)
+}
+
+/// A realistic agent spend: the wallet pays `amount` to a merchant (or to the
+/// agent when `to_agent`), and the agent funds the fee from its own 10 ADA
+/// UTxO, receiving `change_back` lovelace back.
+fn spend_with_fee_input(
+  amount: Int,
+  change_back: Int,
+  to_agent: Bool,
+) -> Transaction {
+  let base =
+    spend_tx(
+      assets.from_lovelace(100 * ada),
+      assets.from_lovelace(100 * ada - amount),
+      session(0),
+      session(amount),
+      [agent],
+      interval.between(0, expiry),
+    )
+  let fee_input =
+    Input {
+      output_reference: OutputReference {
+        transaction_id: #"1111111111111111111111111111111111111111111111111111111111111111",
+        output_index: 0,
+      },
+      output: Output {
+        address: agent_address(),
+        value: assets.from_lovelace(10 * ada),
+        datum: NoDatum,
+        reference_script: None,
+      },
+    }
+  let payout =
+    Output {
+      address: if to_agent {
+        agent_address()
+      } else {
+        merchant_address()
+      },
+      value: assets.from_lovelace(amount),
+      datum: NoDatum,
+      reference_script: None,
+    }
+  let change =
+    Output {
+      address: agent_address(),
+      value: assets.from_lovelace(change_back),
+      datum: NoDatum,
+      reference_script: None,
+    }
+  Transaction {
+    ..base,
+    inputs: list.concat(base.inputs, [fee_input]),
+    outputs: list.concat(base.outputs, [payout, change]),
+  }
+}
+
+test agent_fee_change_back_to_agent_is_allowed() {
+  validate(spend_with_fee_input(5 * ada, 10 * ada - 200_000, False))
+}
+
+test agent_rejected_paying_itself() {
+  !validate(spend_with_fee_input(5 * ada, 10 * ada - 200_000, True))
+}
+
+test agent_rejected_inflating_own_change() {
+  // No payout output: the 5 ADA leaves the wallet as extra agent change.
+  !validate(spend_with_fee_input(5 * ada, 15 * ada - 200_000, False))
 }

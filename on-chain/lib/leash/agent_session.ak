@@ -10,6 +10,8 @@
 ////   * a single spend may move at most `per_tx_cap` lovelace out of the wallet,
 ////   * the session's cumulative outflow may not exceed `budget`,
 ////   * no native assets may leave the wallet (only lovelace is budgeted),
+////   * the agent may not route wallet funds to its own key (its fee change
+////     output is on the allow-list, so this closes that path),
 ////   * the new cumulative spend must be recorded in the continuation datum.
 ////
 //// When the owner key signs, the session state must stay unchanged and no
@@ -22,9 +24,9 @@
 use aiken/collection/list
 use aiken/crypto.{ScriptHash, VerificationKeyHash}
 use aiken/interval.{Finite}
-use cardano/address.{Credential}
+use cardano/address.{Credential, VerificationKey}
 use cardano/assets.{AssetName, Lovelace}
-use cardano/transaction.{Transaction}
+use cardano/transaction.{Output, Transaction}
 use contracts_library/smart_wallet/checks.{sum_at_credential}
 use contracts_library/smart_wallet/withdrawal
 
@@ -100,6 +102,7 @@ pub fn agent_spend_valid(
     valid_before(self, current.expires_at),
     other_assets_kept,
     lovelace_out >= 0,
+    no_self_payment(self, current.agent),
     lovelace_out <= current.per_tx_cap,
     current.spent + lovelace_out <= current.budget,
     next == SessionState { ..current, spent: current.spent + lovelace_out },
@@ -119,6 +122,32 @@ fn valid_before(self: Transaction, deadline: Int) -> Bool {
       }
     _ -> False
   }
+}
+
+/// The agent pays its own fees, so its change output must be allowed by the
+/// recipient allow-list. That must not become a way to pay itself: across the
+/// whole transaction, addresses with the agent's payment key may not receive
+/// more lovelace than they put in (fees make the difference negative).
+fn no_self_payment(self: Transaction, agent: VerificationKeyHash) -> Bool {
+  let agent_credential = VerificationKey(agent)
+  let lovelace_at_agent =
+    fn(outputs: List<Output>) {
+      list.foldl(
+        outputs,
+        0,
+        fn(output, total) {
+          if output.address.payment_credential == agent_credential {
+            total + assets.lovelace_of(output.value)
+          } else {
+            total
+          }
+        },
+      )
+    }
+  let received = lovelace_at_agent(self.outputs)
+  let contributed =
+    lovelace_at_agent(list.map(self.inputs, fn(input) { input.output }))
+  received <= contributed
 }
 
 /// Net lovelace leaving the NFT-bearing wallet UTxO, and whether every
