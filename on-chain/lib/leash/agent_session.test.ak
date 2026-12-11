@@ -8,7 +8,9 @@ use cardano/transaction.{
   placeholder,
 }
 use contracts_library/smart_wallet/types.{WalletDatum}
-use leash/agent_session.{SessionState, initial_state_valid, validate_withdraw}
+use leash/agent_session.{
+  SessionState, registration_state_valid, validate_withdraw,
+}
 
 // ------------------------------------------------------------------ fixtures
 
@@ -40,6 +42,7 @@ fn session(spent: Int) -> SessionState {
     per_tx_cap: 10 * ada,
     budget: 20 * ada,
     spent,
+    version: 0,
   }
 }
 
@@ -186,6 +189,15 @@ test agent_rejected_when_extending_expiry() {
   )
 }
 
+test agent_rejected_when_changing_version() {
+  !agent_spend(
+    5 * ada,
+    session(0),
+    SessionState { ..session(5 * ada), version: 1 },
+    expiry,
+  )
+}
+
 test agent_rejected_when_rotating_agent_key() {
   !agent_spend(
     5 * ada,
@@ -279,29 +291,47 @@ test owner_and_agent_cosigned_uses_owner_path() {
 
 // ----------------------------------------------------- registration (publish)
 
-test initial_state_accepts_fresh_session() {
-  initial_state_valid(session(0))
+test registration_accepts_fresh_session() {
+  registration_state_valid(session(0), 0)
 }
 
-test initial_state_rejects_prior_spend() {
-  !initial_state_valid(session(1))
+test registration_accepts_renewal_mid_session() {
+  registration_state_valid(
+    SessionState { ..session(15 * ada), budget: 40 * ada, expires_at: expiry * 2 },
+    0,
+  )
 }
 
-test initial_state_rejects_budget_below_cap() {
-  !initial_state_valid(SessionState { ..session(0), budget: 5 * ada })
+test registration_accepts_revoked_session() {
+  registration_state_valid(
+    SessionState { ..session(15 * ada), expires_at: 0, budget: 15 * ada },
+    0,
+  )
 }
 
-test initial_state_rejects_zero_cap() {
-  !initial_state_valid(SessionState { ..session(0), per_tx_cap: 0, budget: 0 })
+test registration_rejects_wrong_version() {
+  !registration_state_valid(session(0), 1)
 }
 
-test initial_state_rejects_revoked_session() {
-  !initial_state_valid(SessionState { ..session(0), expires_at: 0 })
+test registration_rejects_spent_over_budget() {
+  !registration_state_valid(session(25 * ada), 0)
 }
 
-test initial_state_rejects_malformed_data() fail {
+test registration_rejects_negative_spent() {
+  !registration_state_valid(session(-1), 0)
+}
+
+test registration_rejects_negative_cap() {
+  !registration_state_valid(SessionState { ..session(0), per_tx_cap: -1 }, 0)
+}
+
+test registration_rejects_negative_expiry() {
+  !registration_state_valid(SessionState { ..session(0), expires_at: -1 }, 0)
+}
+
+test registration_rejects_malformed_data() fail {
   let junk: Data = 42
-  initial_state_valid(junk)
+  registration_state_valid(junk, 0)
 }
 
 // ---------------------------------------------------------------- properties

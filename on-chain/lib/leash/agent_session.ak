@@ -18,8 +18,12 @@
 //// session rule applies; the other library spenders (period limit, recipient
 //// allow-list, ...) still run as a global cap on every spend.
 ////
-//// The kill switch is an owner `UpdatePermissions` that rewrites this
-//// script's state (e.g. `expires_at = 0`): no new script, no re-registration.
+//// Session versions: the library wallet only lets a kept spender's data stay
+//// identical across `UpdatePermissions`, so a session is changed by swapping
+//// this script for a new instance (`version + 1`, a different hash) in one
+//// transaction: unregister the old, register the new. The kill switch is such
+//// a swap to a revoked session (`expires_at = 0`). The wallet is never left
+//// without a session script in between.
 
 use aiken/collection/list
 use aiken/crypto.{ScriptHash, VerificationKeyHash}
@@ -44,17 +48,25 @@ pub type SessionState {
   budget: Lovelace,
   /// Lovelace the agent has moved out so far in this session.
   spent: Lovelace,
+  /// The script instance this state belongs to (equals the `version`
+  /// parameter), so off-chain code can rebuild the script from the datum.
+  version: Int,
 }
 
-/// The state a wallet must carry when this script is registered: a usable,
-/// not-yet-used session.
-pub fn initial_state_valid(data: Data) -> Bool {
+/// The state checked when this script instance is registered: on wallet
+/// `Mint`, and on the `UpdatePermissions` that swaps it in for an older
+/// session (renewal or kill switch). Both paths already require the wallet
+/// admin (owner), so the check demands a well-formed, internally consistent
+/// state tagged with this instance's `version`; a revoked session
+/// (`expires_at = 0`) is allowed.
+pub fn registration_state_valid(data: Data, version: Int) -> Bool {
   expect state: SessionState = data
   and {
-    state.spent == 0,
-    state.per_tx_cap > 0,
-    state.budget >= state.per_tx_cap,
-    state.expires_at > 0,
+    state.version == version,
+    state.spent >= 0,
+    state.per_tx_cap >= 0,
+    state.budget >= state.spent,
+    state.expires_at >= 0,
   }
 }
 

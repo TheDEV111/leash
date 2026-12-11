@@ -24,11 +24,13 @@ export type SessionState = {
   budget: bigint;
   /** Lovelace spent by the agent so far. */
   spent: bigint;
+  /** Session script instance this state belongs to (a script parameter too). */
+  version: number;
 };
 
-/** `SessionState` as Plutus data: `Constr 0 [agent, expires_at, per_tx_cap, budget, spent]`. */
+/** `SessionState` as Plutus data: `Constr 0 [agent, expires_at, per_tx_cap, budget, spent, version]`. */
 export function sessionStateToData(s: SessionState): Data {
-  return mConStr0([s.agent, BigInt(s.expiresAt), s.perTxCap, s.budget, s.spent]);
+  return mConStr0([s.agent, BigInt(s.expiresAt), s.perTxCap, s.budget, s.spent, BigInt(s.version)]);
 }
 
 /** Mirrors on-chain `initial_state_valid`, so bad limits fail before a tx is built. */
@@ -38,6 +40,7 @@ export function sessionProblem(s: SessionState): string | null {
   if (s.perTxCap <= 0n) return "per-transaction cap must be positive";
   if (s.budget < s.perTxCap) return "session budget must be at least the per-transaction cap";
   if (s.expiresAt <= 0) return "session expiry must be set";
+  if (s.version !== 0) return "a new wallet's session starts at version 0";
   return null;
 }
 
@@ -112,14 +115,36 @@ function spenderJson(datumCbor: string, scriptHash: string): PlutusJson {
 
 /** Decode our session state from a wallet datum. */
 export function decodeSessionState(datumCbor: string, sessionHash: string): SessionState {
-  const f = asConstr(spenderJson(datumCbor, sessionHash), "SessionState");
+  return sessionStateFromJson(spenderJson(datumCbor, sessionHash));
+}
+
+function sessionStateFromJson(j: PlutusJson): SessionState {
+  const f = asConstr(j, "SessionState");
   return {
     agent: asBytes(f[0], "agent"),
     expiresAt: Number(asInt(f[1], "expires_at")),
     perTxCap: asInt(f[2], "per_tx_cap"),
     budget: asInt(f[3], "budget"),
     spent: asInt(f[4], "spent"),
+    version: Number(asInt(f[5], "version")),
   };
+}
+
+/**
+ * The session spender in a wallet datum: the one entry that is neither of the
+ * library spenders. Returns its hash and decoded state.
+ */
+export function findSessionEntry(
+  datumCbor: string,
+  libraryHashes: string[],
+): { hash: string; state: SessionState } {
+  const fields = asConstr(deserializeDatum<PlutusJson>(datumCbor), "WalletDatum");
+  const spenders = fields[0];
+  if (!spenders || !("map" in spenders)) throw new Error("spenders: expected a map");
+  const others = spenders.map.filter(({ k }) => !("bytes" in k && libraryHashes.includes(k.bytes)));
+  if (others.length !== 1) throw new Error(`expected exactly one session spender, found ${others.length}`);
+  const [entry] = others;
+  return { hash: asBytes(entry!.k, "session hash"), state: sessionStateFromJson(entry!.v) };
 }
 
 /** Decode the library period-limit state from a wallet datum. */
@@ -154,6 +179,22 @@ export function withSpenderData(datum: WalletDatum, scriptHash: string, data: Da
   return {
     ...datum,
     spenders: datum.spenders.map((s) => (s.scriptHash === scriptHash ? { ...s, data } : s)),
+  };
+}
+
+/** Swap one spender for another in place (same position), with new data. */
+export function replaceSpender(
+  datum: WalletDatum,
+  oldHash: string,
+  newHash: string,
+  data: Data,
+): WalletDatum {
+  if (!datum.spenders.some((s) => s.scriptHash === oldHash)) {
+    throw new Error(`spender ${oldHash} not in wallet datum`);
+  }
+  return {
+    ...datum,
+    spenders: datum.spenders.map((s) => (s.scriptHash === oldHash ? { scriptHash: newHash, data } : s)),
   };
 }
 

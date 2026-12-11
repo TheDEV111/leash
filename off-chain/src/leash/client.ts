@@ -4,6 +4,8 @@ import {
   type IFetcher,
   type ISubmitter,
   type NetworkInput,
+  type PlutusScript,
+  resolveDataHash,
   toMeshUtxo,
   TxBuilder,
   type TxWallet,
@@ -22,9 +24,10 @@ import {
 
 import {
   decodePeriodState,
-  decodeSessionState,
   decodeWalletDatum,
+  findSessionEntry,
   nextPeriodState,
+  replaceSpender,
   type SessionState,
   sessionProblem,
   sessionStateToData,
@@ -36,6 +39,7 @@ import {
   type LeashScripts,
   leashScripts,
   type OutRef,
+  scriptHashOf,
   spenderScripts,
   walletConfigProblem,
 } from "./scripts.js";
@@ -61,16 +65,29 @@ export type LeashState = {
   datum: WalletDatum;
   lovelace: bigint;
   session: SessionState;
+  /** The live session script instance (its hash is in the datum). */
+  sessionScript: PlutusScript;
+  sessionHash: string;
   period: { period: number; accSpend: number };
 };
 
-/** How long an agent payment stays valid (ms). Must outlast block production. */
-export const AGENT_TX_TTL_MS = 10 * 60_000;
+/**
+ * How long a payment stays valid (ms). Must outlast block production and
+ * submission, and stay inside the ledger's time horizon (short on devnets).
+ */
+export const AGENT_TX_TTL_MS = 180_000;
 
 /** The chain's "now": latest block time (POSIX ms). */
 export async function chainTime(fetcher: IFetcher): Promise<number> {
   const block = await fetcher.get("blocks/latest");
   return Number(block.time) * 1000;
+}
+
+/** The UTxO with `dataHash` recomputed from its inline datum bytes. */
+function withInlineDatumHash(utxo: UTxO): UTxO {
+  const { plutusData } = utxo.output;
+  if (plutusData === undefined) return utxo;
+  return { ...utxo, output: { ...utxo.output, dataHash: resolveDataHash(plutusData, "CBOR") } };
 }
 
 function lovelaceOf(utxo: UTxO): bigint {
@@ -82,6 +99,22 @@ function minusLovelace(assets: Asset[], lovelace: bigint): Asset[] {
   return assets.map((a) =>
     a.unit === "lovelace" ? { unit: a.unit, quantity: (BigInt(a.quantity) - lovelace).toString() } : a,
   );
+}
+
+/**
+ * The library's `walletMintParts` locks a fixed 1.5 ADA in the new wallet
+ * output; with three spenders in the datum that is below the ledger minimum.
+ * Clear the coin on the labelled wallet output so Mesh fills in the exact
+ * minimum for that output (it only does so when no coin is given).
+ */
+function walletOutputAutoMinCoin<T>(parts: T): T {
+  if (Array.isArray(parts)) return parts.map(walletOutputAutoMinCoin) as T;
+  const part = parts as { kind?: string; label?: string; output?: { amount: { coin?: string } } };
+  if (part?.kind === "output" && part.label === "wallet" && part.output) {
+    const { coin: _coin, ...rest } = part.output.amount;
+    return { ...part, output: { ...part.output, amount: rest } } as T;
+  }
+  return parts;
 }
 
 export class LeashClient {
@@ -104,15 +137,23 @@ export class LeashClient {
       this.scripts.settingsAddress,
       this.scripts.settingsPolicy + "73657474696e6773",
     );
-    return utxos.find((u) => u.output.plutusData !== undefined);
+    const utxo = utxos.find((u) => u.output.plutusData !== undefined);
+    return utxo === undefined ? undefined : withInlineDatumHash(utxo);
   }
 
+  /**
+   * The wallet UTxO. Its datum is inline, so the inline bytes are the source
+   * of truth; some indexers (Yaci Store) report a `dataHash` computed over a
+   * re-encoding of it, which Mesh rightly refuses. Recompute the hash from the
+   * inline bytes so the UTxO describes exactly what is on chain.
+   */
   async findWalletUtxo(): Promise<UTxO | undefined> {
     const utxos = await this.input.provider.fetchAddressUTxOs(
       this.scripts.walletAddress,
       this.scripts.walletUnit,
     );
-    return utxos.find((u) => u.output.plutusData !== undefined);
+    const utxo = utxos.find((u) => u.output.plutusData !== undefined);
+    return utxo === undefined ? undefined : withInlineDatumHash(utxo);
   }
 
   /** Current wallet balance, session and period state. */
@@ -120,12 +161,20 @@ export class LeashClient {
     const utxo = await this.findWalletUtxo();
     if (!utxo?.output.plutusData) throw new Error("Leash wallet not found on chain");
     const cbor = utxo.output.plutusData;
+    const s = this.scripts;
+    const entry = findSessionEntry(cbor, [s.periodHash, s.allowListHash]);
+    const sessionScript = s.sessionAt(entry.state.version);
+    if (scriptHashOf(sessionScript) !== entry.hash) {
+      throw new Error("Session spender in the datum is not this wallet's agent_session");
+    }
     return {
       utxo,
       datum: decodeWalletDatum(cbor),
       lovelace: lovelaceOf(utxo),
-      session: decodeSessionState(cbor, this.scripts.sessionHash),
-      period: decodePeriodState(cbor, this.scripts.periodHash),
+      session: entry.state,
+      sessionScript,
+      sessionHash: entry.hash,
+      period: decodePeriodState(cbor, s.periodHash),
     };
   }
 
@@ -168,7 +217,7 @@ export class LeashClient {
     const seed = await this.payerUtxo(this.deployment.walletSeed);
     const s = this.scripts;
     return this.build(
-      walletMintParts({
+      walletOutputAutoMinCoin(walletMintParts({
         script: s.wallet,
         walletTokenName: s.walletTokenName,
         seedUtxo: seed,
@@ -183,7 +232,7 @@ export class LeashClient {
         admin: { kind: "key", hash: this.deployment.ownerKeyHash },
         registerScripts: spenderScripts(s),
         networkId: this.deployment.networkId,
-      }),
+      })),
     );
   }
 
@@ -202,15 +251,33 @@ export class LeashClient {
     );
   }
 
-  /** Replace the agent session (new limits, renewal, or agent rotation). Owner only. */
-  async setSession(next: SessionState): Promise<BuiltTx> {
-    const { utxo, datum } = await this.state();
+  /**
+   * Replace the agent session (new limits or renewal). Owner only.
+   *
+   * The library wallet keeps a kept spender's data identical across
+   * `UpdatePermissions`, so the session is changed by swapping in the next
+   * instance (version + 1, a new hash) in the same transaction: the old one is
+   * unregistered, the new one registered (its `publish` validates the state).
+   * `next.version` is set here. Rotating to a new agent also needs the
+   * allow-list and Settings members updated: use a new Leash wallet for that.
+   */
+  async setSession(next: Omit<SessionState, "version">): Promise<BuiltTx> {
+    const { utxo, datum, session, sessionScript, sessionHash } = await this.state();
+    const version = session.version + 1;
+    const newScript = this.scripts.sessionAt(version);
     return this.build(
       walletUpdatePermissionsParts({
         script: this.scripts.wallet,
         walletUtxo: utxo,
-        newDatum: withSpenderData(datum, this.scripts.sessionHash, sessionStateToData(next)),
+        newDatum: replaceSpender(
+          datum,
+          sessionHash,
+          scriptHashOf(newScript),
+          sessionStateToData({ ...next, version }),
+        ),
         admin: { kind: "key", hash: this.deployment.ownerKeyHash },
+        deregisterScripts: [sessionScript],
+        registerScripts: [newScript],
       }),
     );
   }
@@ -223,14 +290,14 @@ export class LeashClient {
 
   /** Close the wallet: burn the NFT, deregister spenders; funds go to the owner. */
   async close(): Promise<BuiltTx> {
-    const { utxo } = await this.state();
+    const { utxo, sessionScript } = await this.state();
     return this.build(
       walletCloseParts({
         script: this.scripts.wallet,
         walletTokenName: this.scripts.walletTokenName,
         walletUtxo: utxo,
         admin: { kind: "key", hash: this.deployment.ownerKeyHash },
-        deregisterScripts: spenderScripts(this.scripts),
+        deregisterScripts: spenderScripts(this.scripts, sessionScript),
       }),
     );
   }
@@ -274,7 +341,7 @@ export class LeashClient {
     if (!isOwner) {
       datum = withSpenderData(
         datum,
-        s.sessionHash,
+        state.sessionHash,
         sessionStateToData({ ...state.session, spent: state.session.spent + lovelace }),
       );
     }
@@ -289,7 +356,7 @@ export class LeashClient {
         payoutAmount: [{ unit: "lovelace", quantity: lovelace.toString() }],
         changeAmount: minusLovelace(state.utxo.output.amount, lovelace),
         signers: [signer],
-        spenderScripts: spenderScripts(s),
+        spenderScripts: spenderScripts(s, state.sessionScript),
         validFrom,
         validUntil,
       }),

@@ -28,6 +28,7 @@ const DEPLOYMENT: LeashDeployment = {
   ownerKeyHash: OWNER,
   agentKeyHash: AGENT,
   agentAddress: MERCHANT,
+  ownerAddress: MERCHANT,
   settingsSeed: { txHash: TX, outputIndex: 0 },
   settingsApplyDelay: 0,
   walletSeed: { txHash: TX, outputIndex: 1 },
@@ -42,6 +43,7 @@ const SESSION: SessionState = {
   perTxCap: 10_000_000n,
   budget: 20_000_000n,
   spent: 0n,
+  version: 0,
 };
 
 describe("leash scripts", () => {
@@ -60,6 +62,12 @@ describe("leash scripts", () => {
     expect(other.walletHash).not.toBe(base.walletHash);
     expect(other.sessionHash).not.toBe(base.sessionHash);
     expect(other.settingsPolicy).toBe(base.settingsPolicy);
+  });
+
+  it("gives each session version its own script hash", () => {
+    const s = leashScripts(DEPLOYMENT);
+    expect(s.sessionAt(0).code).toBe(s.session.code);
+    expect(s.sessionAt(1).code).not.toBe(s.session.code);
   });
 
   it("changes the allow-list script when merchants change", () => {
@@ -92,6 +100,7 @@ describe("session state", () => {
     ["budget below cap", { budget: 1n }],
     ["no expiry", { expiresAt: 0 }],
     ["bad agent", { agent: "00" }],
+    ["non-zero version", { version: 1 }],
   ])("rejects %s", (_, patch) => {
     expect(sessionProblem({ ...SESSION, ...patch })).not.toBeNull();
   });

@@ -23,7 +23,7 @@ import { bundledBlueprint, findValidator } from "../contract.js";
 //   Smart wallet (library `smart_wallet`)  NFT-bearing UTxO, admin = owner key
 //   spenders (withdraw-0):
 //     lovelace_spending_period_limit (library)   global cap per period
-//     full_recipient_allow_list      (library)   merchants + agent fee-change address
+//     full_recipient_allow_list      (library)   merchants + owner + agent fee-change address
 //     agent_session                  (ours)      per-agent session rules
 //
 // The Smart wallet's WalletConfig has two fields, so it is stored with the
@@ -44,6 +44,12 @@ export type LeashDeployment = {
   agentKeyHash: string;
   /** The agent's fee-paying address; its change output must pass the allow-list. */
   agentAddress: string;
+  /**
+   * The owner's address: allowed so the owner's fee change passes the
+   * allow-list and the owner can withdraw to itself. Paying the owner is not
+   * a leak, so the agent may pay it too.
+   */
+  ownerAddress: string;
   /** Seed spent when launching the Settings UTxO. */
   settingsSeed: OutRef;
   /** Minimum ms between a Settings proposal and its application. */
@@ -74,8 +80,11 @@ export type LeashScripts = {
   periodHash: string;
   allowList: PlutusScript;
   allowListHash: string;
+  /** Session script at version 0 (the one minted with the wallet). */
   session: PlutusScript;
   sessionHash: string;
+  /** The session script for any version (each session change bumps it). */
+  sessionAt: (version: number) => PlutusScript;
   /** Reward addresses of the three withdraw-0 spenders, for display. */
   rewardAddresses: { period: string; allowList: string; session: string };
 };
@@ -98,11 +107,12 @@ export function leashSettingsParams(d: LeashDeployment): SettingsParams {
   };
 }
 
-/** Our `agent_session` validator, parameterised for one wallet. */
+/** Our `agent_session` validator, parameterised for one wallet and session version. */
 export function agentSessionScript(
   walletCredential: Credential,
   walletTokenName: string,
   ownerKeyHash: string,
+  version: number,
 ): PlutusScript {
   if (bundledBlueprint === null) {
     throw new Error("No blueprint bundled: run `just build` at the repo root first.");
@@ -111,7 +121,7 @@ export function agentSessionScript(
   return {
     code: applyParamsToScript(
       compiled,
-      [credentialToData(walletCredential), walletTokenName, ownerKeyHash],
+      [credentialToData(walletCredential), walletTokenName, ownerKeyHash, BigInt(version)],
       "Mesh",
     ),
     version: PLUTUS_V3,
@@ -141,9 +151,11 @@ export function leashScripts(d: LeashDeployment): LeashScripts {
   });
   const allowList = fullRecipientAllowListScript({
     ...scoped,
-    allowed: [...d.merchants, d.agentAddress],
+    allowed: [...d.merchants, d.ownerAddress, d.agentAddress],
   });
-  const session = agentSessionScript(walletCredential, walletTokenName, d.ownerKeyHash);
+  const sessionAt = (version: number) =>
+    agentSessionScript(walletCredential, walletTokenName, d.ownerKeyHash, version);
+  const session = sessionAt(0);
 
   return {
     settings,
@@ -161,6 +173,7 @@ export function leashScripts(d: LeashDeployment): LeashScripts {
     allowListHash: hashOf(allowList),
     session,
     sessionHash: hashOf(session),
+    sessionAt,
     rewardAddresses: {
       period: withdrawalScriptAddress(period, d.networkId),
       allowList: withdrawalScriptAddress(allowList, d.networkId),
@@ -169,10 +182,12 @@ export function leashScripts(d: LeashDeployment): LeashScripts {
   };
 }
 
-/** The spender scripts, in the order they are invoked on every spend. */
-export function spenderScripts(s: LeashScripts): PlutusScript[] {
-  return [s.period, s.allowList, s.session];
+/** The spender scripts, with the given session instance (default: version 0). */
+export function spenderScripts(s: LeashScripts, session: PlutusScript = s.session): PlutusScript[] {
+  return [s.period, s.allowList, session];
 }
+
+export { hashOf as scriptHashOf };
 
 /** Mirrors the library's M-of-N rule so a bad config never reaches Settings. */
 export function walletConfigProblem(members: string[], threshold: number): string | null {
