@@ -37,6 +37,19 @@ async function poll<T>(fn: () => Promise<T>, ok: (v: T) => boolean, tries = 60):
   throw new Error("timed out waiting for the devnet");
 }
 
+/** Faucet top-up (ADA), retried: the devnet faucet can briefly lose a race for its own UTxO. */
+async function topup(provider: YaciProvider, address: string, ada: string): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await provider.addressTopup(address, ada);
+      return;
+    } catch (e) {
+      if (attempt >= 5) throw e;
+      await wait(2_000 * attempt);
+    }
+  }
+}
+
 async function brewWallet(provider: YaciProvider): Promise<{ wallet: MeshWallet; address: string; keyHash: string }> {
   const brewed = MeshWallet.brew();
   const words = Array.isArray(brewed) ? brewed : String(brewed).split(" ");
@@ -60,8 +73,8 @@ async function brewWallet(provider: YaciProvider): Promise<{ wallet: MeshWallet;
     const attacker = await brewWallet(provider);
 
     // Yaci topup is in ADA. Small UTxOs double as collateral.
-    for (const amount of ["10", "5000", "5000"]) await provider.addressTopup(owner.address, amount);
-    for (const amount of ["10", "100"]) await provider.addressTopup(agent.address, amount);
+    for (const amount of ["10", "5000", "5000"]) await topup(provider, owner.address, amount);
+    for (const amount of ["10", "100"]) await topup(provider, agent.address, amount);
     await poll(() => provider.fetchAddressUTxOs(owner.address), (u) => u.length >= 3);
     await poll(() => provider.fetchAddressUTxOs(agent.address), (u) => u.length >= 2);
 
